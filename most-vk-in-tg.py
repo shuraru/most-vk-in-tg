@@ -1,28 +1,22 @@
 # -*- coding: utf-8 -*-
 # VK Bridge Bot — мост ВКонтакте <-> Telegram.
 #
-# УСТРОЙСТВО ИНТЕРФЕЙСА:
-#   В чате живёт ОДНО сообщение-экран (карточка). Переходы между блоками
-#   — редактирование этой карточки на месте.
+# v5-надёжный-старт: главные отличия от прошлых версий —
+#   • users.json пишется атомарно: файл больше не может остаться
+#     обрезанным, если процесс убили в момент записи (раньше это
+#     молча стирало все привязки);
+#   • если users.json повреждён, бот восстанавливает его из .bak
+#     и сохраняет повреждённую копию рядом (users.json.broken);
+#   • при запуске в консоли видно состояние базы;
+#   • когда токен не привязан, бот объясняет это прямо на карточке,
+#     а не молча перерисовывает стартовый экран.
 #
-#   Экран «Старт» (нет токена): приветствие + «🔑 Получить токен»
-#   Экран «Меню»: Список, Мут, Статистика, Неделя, История, Помощь,
-#                 Диагностика, Отключить
-#   Экран «Список»: люди кнопками + 🔄 Обновить + ❌ Закрыть
-#   Экран «Диалог»: адресат + Мут, История, Удалить, Бан, К списку, В меню
-#   Экран «Отключить»: подтверждение ✅ Да / ❌ Отмена
+# Остальное как в v4: карточки «Сообщение от …» с кнопкой «Открыть
+# диалог», накопление непрочитанных, склейка, фильтр чатов, двойная
+# проверка токена при отвязке, спеллер, тихие часы.
 #
-# СООБЩЕНИЯ ИЗ ВК:
-#   Приходят всегда, остаются в чате до выхода из диалога («мусор»).
-#   Мут и тихие часы = отправка без звука (disable_notification),
-#   но текст виден. Служебные ответы бота стираются: при следующем
-#   действии или сами через 10 минут (janitor).
-#
-# МЕДИА: фото, голосовые и файлы — в обе стороны (лимит Telegram 20 МБ).
-#   Видео из ВК приходит ссылкой.
-#
-# НАСТРОЙКА: токен бота берётся из переменной окружения TG_BOT_TOKEN
-#   (файл .env или export TG_BOT_TOKEN=...). В коде его быть не должно.
+# ВАЖНО: файл содержит токен бота — не выкладывай его в публичный
+# репозиторий.
 #
 # Запуск: python main.py
 
@@ -31,7 +25,6 @@ import html
 import json
 import logging
 import os
-import random
 import re
 import shutil
 import threading
@@ -45,8 +38,11 @@ import vk_api.utils
 from vk_api.longpoll import VkLongPoll, VkEventType
 
 # ==================== НАСТРОЙКИ ====================
+
 TG_BOT_TOKEN = "8816589435:AAFXZCZ-A1hGO-IDdUKF2nhpCwgtULMvI0U"
 API = "https://api.telegram.org/bot" + TG_BOT_TOKEN
+
+BOT_VERSION = "v5-надёжный-старт"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 USERS_FILE = os.path.join(BASE_DIR, "users.json")
@@ -57,14 +53,15 @@ MAX_EPHEMERAL = 20
 MAX_MAP = 100
 MAX_SERVICE_CACHE = 500
 LIST_LIMIT = 10
-BATCH_WINDOW = 45   # сколько секунд подряд идущие сообщения склеиваются
-# Автоисправление орфографии и заглавная буква в исходящих.
-AUTO_FIX_TEXT = True
-# Не пересылать сообщения в Telegram, когда ваш аккаунт ВК онлайн.
-SKIP_WHEN_ONLINE = False
-ONLINE_CHECK_SEC = 30
 
-EPHEMERAL_TTL = 600  # сек: срок жизни служебных сообщений
+BATCH_WINDOW = 45      # сколько секунд подряд идущие сообщения склеиваются
+AUTO_FIX_TEXT = True   # исправлять орфографию и ставить заглавную
+SKIP_WHEN_ONLINE = False  # не пересылать в TG, когда ваш ВК-аккаунт онлайн
+ONLINE_CHECK_SEC = 30  # кэш проверки онлайна, сек
+
+EPHEMERAL_TTL = 600    # сек: срок жизни служебных сообщений
+NOTIF_LIFE = 3600      # сек: сколько живёт карточка «Сообщение от …»
+PENDING_LIMIT = 20     # максимум накопленных сообщений на человека
 
 # Приложение Kate Mobile — у него осталось право на сообщения.
 AUTH_CLIENT_ID = 2685278
@@ -101,7 +98,7 @@ def remember_vk_id(mid):
 SLASH_COMMANDS = ("/start", "/list", "/stat", "/week", "/hist",
                   "/help", "/mute", "/unmute", "/unban", "/ban",
                   "/тишина", "/diag", "/token", "/r", "/приложение",
-                  "/удалить", "/меню", "/кнопки")
+                  "/удалить", "/меню", "/кнопки", "/чистка")
 
 APP_SETUP_INFO = (
     "🛠 **Как создать своё приложение ВК** (если нужно для других "
@@ -122,16 +119,19 @@ HELP_TEXT = (
     "**Меню** — все кнопки управления в одном месте.\n"
     "**📋 Список** — тап по человеку открывает диалог с ним. "
     "Дальше просто пиши текст — он уйдёт в ВК и сотрётся из чата.\n"
+    "Новое сообщение из ВК приходит карточкой «💬 Сообщение от …» — "
+    "жми «💬 Открыть диалог», чтобы прочитать и ответить.\n"
     "Reply на входящее из ВК — ответ конкретному человеку с цитатой.\n"
     "**🔇 Мут** — без звука (или от выбранного человека в диалоге).\n"
     "**📊 Статистика / 🗓 Неделя** — кто сколько писал.\n"
-    "**🕘 История** — последние 10 сообщений с адресатом.\n"
+    "**🕘 История** — в диалоге: последние 10 сообщений.\n"
     "**🔌 Отключить** — отвязать ВК и стереть токен.\n\n"
     "**Команды:**\n"
     "/меню — открыть меню\n"
     "ссылка с access_token= — привязать токен (сообщение удалится)\n"
     "/token <токен> — то же самое\n"
     "/удалить N и /удалить всё — чистка переписки ВК\n"
+    "/чистка — пересобрать список диалогов заново\n"
     "/кнопки — снять оставшиеся кнопки со старых сообщений\n"
     "/ban, /unban — чёрный список\n"
     "/тишина 23 8 — ночной режим; /тишина off — выключить\n"
@@ -210,7 +210,7 @@ def vk_online(chat_id):
 # ---------- «мусор» чата: всё, кроме карточки-экрана ----------
 
 def trash_add(chat_id, mid):
-    """Помечает сообщение (пересланное из ВК) как временный мусор чата."""
+    """Помечает сообщение как временный мусор чата."""
     if not mid:
         return
     p = profile(chat_id)
@@ -220,8 +220,8 @@ def trash_add(chat_id, mid):
 
 
 def purge_chat(chat_id):
-    """Стирает всё, кроме карточки-экрана: пересланные из ВК,
-    служебные сообщения, подтверждения."""
+    """Стирает всё, кроме карточки-экрана: пересланное из ВК,
+    служебные сообщения, карточки-уведомления. Сбрасывает склейку."""
     p = profile(chat_id)
     keep = p.get("screen_msg_id")
     ids = set()
@@ -234,8 +234,96 @@ def purge_chat(chat_id):
         delete_message(chat_id, mid)
     p["to_delete"] = []
     p["trash"] = []
-    p["map"] = {}          # reply после чистки не найдёт удалённые сообщения
+    p["map"] = {}       # reply после чистки не найдёт удалённые сообщения
+    p["batch"] = None
+    p["pending"] = {}
+    p["notifs"] = {}
     save_users()
+
+
+# ---------- уведомления о новых сообщениях из ВК ----------
+
+def notif_text(who, count):
+    name = html.escape(who)
+    if count > 1:
+        return f"💬 **Сообщение от {name}**\nНовых сообщений: {count}"
+    return f"💬 **Сообщение от {name}**"
+
+
+def notif_markup(uid):
+    return json.dumps({"inline_keyboard": [[
+        {"text": "💬 Открыть диалог", "callback_data": f"sel:{uid}"}]]},
+        ensure_ascii=False)
+
+
+def notify_incoming(chat_id, uid, who, text, silent=False):
+    """Сообщение из ВК не показывается сразу: копится до открытия
+    диалога, а в чат летит карточка с кнопкой «Открыть диалог»."""
+    p = profile(chat_id)
+    now = time.time()
+    notifs = p.setdefault("notifs", {})
+
+    # подчищаем карточки, которым больше часа
+    for other, n in list(notifs.items()):
+        if now - n.get("ts", 0) > NOTIF_LIFE:
+            delete_message(chat_id, n["mid"])
+            if n["mid"] in p.get("trash", []):
+                p["trash"].remove(n["mid"])
+            notifs.pop(other, None)
+
+    pend = p.setdefault("pending", {})
+    lst = pend.setdefault(uid, [])
+    lst.append({"t": text, "ts": now})
+    del lst[:-PENDING_LIMIT]  # максимум PENDING_LIMIT последних сообщений
+
+    n = notifs.get(uid)
+    if n and now - n.get("ts", 0) <= NOTIF_LIFE:
+        # карточка этого человека уже висит — обновим счётчик на месте
+        n["count"] += 1
+        n["ts"] = now
+        try:
+            r = requests.post(f"{API}/editMessageText", json={
+                "chat_id": chat_id, "message_id": n["mid"],
+                "text": to_html(notif_text(who, n["count"])),
+                "parse_mode": "HTML",
+                "reply_markup": notif_markup(uid),
+            }, timeout=10)
+            if r.ok or "message is not modified" in r.text:
+                save_users()
+                return
+        except Exception:
+            pass
+        trash_add(chat_id, n["mid"])  # редактирование не вышло — новая
+
+    mid = send_tg(chat_id, notif_text(who, 1), inline=[[{
+        "text": "💬 Открыть диалог", "callback_data": f"sel:{uid}"}]],
+        silent=silent)
+    if mid:
+        notifs[uid] = {"mid": mid, "count": len(lst), "ts": now}
+        trash_add(chat_id, mid)  # сотрётся при выходе из диалога
+    save_users()
+
+
+def open_pending(chat_id, uid):
+    """Показывает накопившееся на карточке диалога и убирает уведомление."""
+    p = profile(chat_id)
+    msgs = (p.get("pending") or {}).pop(uid, None) or []
+    notif = (p.get("notifs") or {}).pop(uid, None)
+    if notif:
+        delete_message(chat_id, notif["mid"])
+        if notif["mid"] in p.get("trash", []):
+            p["trash"].remove(notif["mid"])
+    save_users()
+    if not msgs:
+        return
+    who = get_name(chat_id, uid)
+    lines = [f"📬 **Непрочитанное от {html.escape(who)}**:\n"]
+    for m in msgs:
+        t = time.strftime("%H:%M", time.localtime(m.get("ts", 0)))
+        lines.append(f"`[{t}]` {m['t'][:500]}")
+    mid = send_tg(chat_id, "\n".join(lines)[:4000], silent=True)
+    if mid:
+        trash_add(chat_id, mid)  # сотрётся вместе с диалогом
 
 
 # ---------- медиа: ВК -> Telegram и Telegram -> ВК ----------
@@ -284,9 +372,9 @@ def vk_send(chat_id, text, silent=False):
 
 
 def vk_batch_send(chat_id, uid, who, text, silent=False):
-    """Сообщение от человека в Telegram. Новые сообщения того же
-    отправителя в течение BATCH_WINDOW секунд дописываются в одно
-    сообщение — чат не превращается в простыню."""
+    """Сообщение от человека в Telegram (при открытом диалоге). Новые
+    сообщения того же отправителя в течение BATCH_WINDOW секунд
+    дописываются в одно — чат не превращается в простыню."""
     p = profile(chat_id)
     b = p.get("batch")
     now = time.time()
@@ -298,7 +386,7 @@ def vk_batch_send(chat_id, uid, who, text, silent=False):
             try:
                 r = requests.post(f"{API}/editMessageText", json={
                     "chat_id": chat_id, "message_id": b["mid"],
-                    "text": to_html(new_text)[:4000],
+                    "text": to_html(f"💬 **{who}**:\n{new_text}")[:4000],
                     "parse_mode": "HTML"}, timeout=10)
                 if r.ok or "message is not modified" in r.text:
                     b["text"] = new_text
@@ -308,7 +396,7 @@ def vk_batch_send(chat_id, uid, who, text, silent=False):
             except Exception:
                 pass
             fresh = False  # редактирование не вышло — пришлём отдельно
-    mid = vk_send(chat_id, f"💬 **{html.escape(who)}**:\n{text}", silent)
+    mid = vk_send(chat_id, f"💬 **{who}**:\n{text}", silent)
     if mid:
         p["batch"] = {"uid": uid, "mid": mid, "ts": now, "text": text}
         trash_add(chat_id, mid)
@@ -354,7 +442,8 @@ def download_tg_file(msg):
     else:
         return None, None
     try:
-        r = requests.get(f"{API}/getFile", params={"file_id": fid}, timeout=10)
+        r = requests.get(f"{API}/getFile", params={"file_id": fid},
+                         timeout=10)
         path = r.json()["result"]["file_path"]
         blob = requests.get(
             f"https://api.telegram.org/file/bot{TG_BOT_TOKEN}/{path}",
@@ -390,13 +479,29 @@ def upload_vk_attachment(chat_id, uid, kind, data, filename):
         return None
 
 
-# ---------- определение служебных собеседников ----------
+# ---------- определение служебных собеседников и чатов ----------
 
 def is_service_name(name):
     low = (name or "").lower().strip()
     if not low:
         return False
     return any(s in low for s in SERVICE_NAMES)
+
+
+def is_group_message(event):
+    """True — сообщение из мультипользовательского чата или сообщества."""
+    pid = getattr(event, "peer_id", None)
+    if pid and pid >= 2000000000:
+        return True
+    if getattr(event, "chat_id", None):
+        return True
+    raw = getattr(event, "raw", None)
+    if isinstance(raw, dict):
+        obj = raw.get("object") or {}
+        msg = obj.get("message") or obj  # старый и новый формат обновлений
+        if isinstance(msg, dict) and (msg.get("peer_id") or 0) >= 2000000000:
+            return True
+    return False
 
 
 def peer_kind(chat_id, uid):
@@ -431,37 +536,71 @@ def peer_kind(chat_id, uid):
 
 # ---------- пользователи: сохранение и профиль ----------
 
+def _hydrate_record(v):
+    """Приводит запись пользователя из JSON к рабочему виду."""
+    v["dialogs"] = {
+        int(uid): d for uid, d in v.get("dialogs", {}).items()
+        if 0 < int(uid) < 2000000000
+        and not is_service_name(d.get("name", ""))
+    }
+    for key in ("muted_ids", "banned"):
+        v[key] = [int(x) for x in v.get(key, [])]
+    v.setdefault("to_delete", [])
+    v["to_delete"] = [x if isinstance(x, list) else [x, 0]
+                      for x in v.get("to_delete", [])]
+    v.setdefault("trash", [])
+    v.setdefault("map", {})
+    v.setdefault("days", {})
+    v["pending"] = {int(k2): val for k2, val
+                    in v.get("pending", {}).items()}
+    v["notifs"] = {int(k2): val for k2, val
+                   in v.get("notifs", {}).items()}
+    v["service_cache"] = {}
+    v.pop("batch", None)
+
+
 def load_users():
-    if os.path.exists(USERS_FILE):
+    """Читает базу. Если файл повреждён — пробует резервную копию,
+    повреждённый оригинал сохраняет рядом для разбора."""
+    for path in (USERS_FILE, USERS_FILE + ".bak"):
+        if not os.path.exists(path):
+            continue
         try:
-            with open(USERS_FILE, encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 data = json.load(f)
             for k, v in data.items():
-                cid = int(k)
-                v["dialogs"] = {
-                    int(uid): d for uid, d in v.get("dialogs", {}).items()
-                    if 0 < int(uid) < 2000000000
-                    and not is_service_name(d.get("name", ""))
-                }
-                for key in ("muted_ids", "banned"):
-                    v[key] = [int(x) for x in v.get(key, [])]
-                v.setdefault("to_delete", [])
-                v["to_delete"] = [x if isinstance(x, list) else [x, 0]
-                                  for x in v.get("to_delete", [])]
-                v.setdefault("trash", [])
-                v.setdefault("map", {})
-                v.setdefault("days", {})
-                v["service_cache"] = {}
-                users[cid] = v
-        except Exception:
-            logging.exception("Не удалось прочитать users.json")
+                _hydrate_record(v)
+                users[int(k)] = v
+            if path != USERS_FILE:
+                print("⚠️ users.json повреждён — база восстановлена из "
+                      "users.json.bak")
+                logging.warning("users.json повреждён, восстановлен из .bak")
+            return True
+        except Exception as e:
+            logging.exception("Не удалось прочитать %s: %s", path, e)
+            try:
+                shutil.copy2(path, path + ".broken")
+                print(f"⚠️ Файл {os.path.basename(path)} повреждён — копия "
+                      f"сохранена как {os.path.basename(path)}.broken")
+            except Exception:
+                pass
+    print("ℹ️ users.json не найден — начинаю с пустой базы "
+          "(привязки ВК придётся восстановить заново)")
+    return False
 
 
 def save_users():
+    """Атомарная запись: сначала во временный файл, затем замена.
+    Обрыв процесса не оставит обрезанный users.json."""
     with lock:
-        with open(USERS_FILE, "w", encoding="utf-8") as f:
-            json.dump({str(k): v for k, v in users.items()},
-                      f, ensure_ascii=False)
+        tmp = USERS_FILE + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({str(k): v for k, v in users.items()},
+                          f, ensure_ascii=False)
+            os.replace(tmp, USERS_FILE)  # атомарно на той же ФС
+        except Exception as e:
+            logging.error("save_users: %s", e)
 
 
 def profile(chat_id):
@@ -469,12 +608,14 @@ def profile(chat_id):
         "vk_token": None, "vk_id": None, "vk_name": None,
         "muted": False, "muted_ids": [], "banned": [],
         "quiet": None,
-        "addressed": None, "last_sender": None,
+        "addressed": None, "last_sender": None, "last_dialog": None,
         "stat_day": "",
         "dialogs": {}, "days": {}, "map": {},
         "to_delete": [],
         "trash": [],
         "service_cache": {},
+        "pending": {},      # непрочитанные сообщения по людям
+        "notifs": {},       # карточки-уведомления по людям
         "screen": "start", "screen_msg_id": None,
     })
 
@@ -556,7 +697,8 @@ def set_screen(chat_id, text, rows=None, screen_name=None, url_btn=None):
     if screen_name:
         p["screen"] = screen_name
 
-    keyboard = {"inline_keyboard": (rows or []) + ([url_btn] if url_btn else [])}
+    keyboard = {"inline_keyboard": (rows or [])
+                + ([url_btn] if url_btn else [])}
     markup = json.dumps(keyboard, ensure_ascii=False)
 
     msg_id = p.get("screen_msg_id")
@@ -626,8 +768,11 @@ def screen_start(chat_id, text=None):
         text = (
             "👋 Привет! Это **мост ВКонтакте ↔ Telegram**.\n\n"
             "**Что я умею:**\n"
-            "• пересылать сообщения из ВК сюда и обратно — текст, фото, "
-            "голосовые и файлы\n"
+            "• новые сообщения из ВК приходят карточкой с кнопкой "
+            "«Открыть диалог»\n"
+            "• пересылать текст, фото, голосовые и файлы туда и обратно\n"
+            "• склеивать серию сообщений в одно\n"
+            "• исправлять опечатки в исходящих\n"
             "• отвечать через reply с цитатой\n"
             "• мутить людей, чёрный список, тихие часы\n"
             "• статистику переписки и историю\n"
@@ -647,8 +792,24 @@ def screen_start(chat_id, text=None):
             "удалить можно кнопкой «🔌 Отключить»."
         )
     set_screen(chat_id, text, screen_name="start",
-               rows=[], url_btn=[{"text": "🔑 Получить токен",
-                                  "url": make_auth_url()}])
+               rows=[],
+               url_btn=[{"text": "🔑 Получить токен",
+                         "url": make_auth_url()}])
+
+
+def screen_no_token(chat_id):
+    """Стартовый экран с объяснением: почему бот не реагирует на команды."""
+    screen_start(
+        chat_id,
+        "🔑 **Токен ВК не привязан.**\n\n"
+        "Именно поэтому команды пока просто стираются, а бот показывает "
+        "этот экран: без привязки ВК мне нечего пересылать.\n\n"
+        "Чтобы всё заработало — нажми «🔑 Получить токен» ниже и пришли "
+        "ссылку сюда (шаги — на предыдущем сообщении, они те же).\n\n"
+        "Если раньше всё работало, а теперь слетело — скорее всего, ВК "
+        "отозвал сессию (например, из-за входа в Kate Mobile с другого "
+        "устройства) или файл базы был повреждён. Привязка делается "
+        "заново за минуту.")
 
 
 def screen_menu(chat_id, text="🏠 **Главное меню**"):
@@ -664,7 +825,6 @@ def screen_menu(chat_id, text="🏠 **Главное меню**"):
          {"text": "🩺 Диагностика", "callback_data": "cmd:diag"}],
         [{"text": "🔌 Отключить", "callback_data": "cmd:unlink"}],
     ]
-
     set_screen(chat_id, text, rows=rows, screen_name="menu")
 
 
@@ -698,9 +858,10 @@ def get_unread_counts(chat_id):
             count=20)
         res = {}
         for item in data.get("items", []):
-            peer = item["conversation"]["peer"]["id"]
-            if 0 < peer < 2000000000:
-                res[peer] = item["conversation"].get("unread_count") or 0
+            peer = item["conversation"]["peer"]
+            if peer.get("type") == "user" and 0 < peer["id"] < 2000000000:
+                res[peer["id"]] = item["conversation"].get("unread_count") \
+                    or 0
         return res
     except Exception:
         return {}
@@ -901,12 +1062,21 @@ def vk_listener(chat_id):
             api = session.get_api()
             logging.info("VK listener %s: запущен", chat_id)
             for event in VkLongPoll(session).listen():
+                # токен отвязали — слушатель больше не нужен
+                if not (chat_id in users and users[chat_id].get("vk_token")):
+                    return
                 if event.type != VkEventType.MESSAGE_NEW or not event.to_me:
                     continue
-                logging.info("VK event %s: от %s, msg_id=%s",
-                             chat_id, event.user_id, event.message_id)
+                if is_group_message(event):
+                    logging.info("VK %s: пропущено: чат/сообщество",
+                                 chat_id)
+                    continue
+                logging.info("VK event %s: от %s, peer=%s, msg_id=%s",
+                             chat_id, event.user_id,
+                             getattr(event, "peer_id", "?"),
+                             event.message_id)
                 if not (0 < event.user_id < 2000000000):
-                    continue  # беседы и сообщества — только ЛС с людьми
+                    continue  # только ЛС с людьми
                 if event.user_id == users[chat_id].get("vk_id"):
                     continue  # свои же исходящие — мимо
                 if peer_kind(chat_id, event.user_id) != "user":
@@ -924,10 +1094,13 @@ def vk_listener(chat_id):
                 p["addressed"] = None
                 save_users()
                 drop_session(chat_id)
-                screen_start(chat_id,
-                             "⛔ **ВК закрыл доступ:** токен отозван или "
-                             "не имеет прав.\n\nНажми «🔑 Получить токен», "
-                             "чтобы подключить заново.")
+                try:
+                    screen_start(chat_id,
+                                 "⛔ **ВК закрыл доступ:** токен отозван "
+                                 "или не имеет прав.\n\nНажми «🔑 Получить "
+                                 "токен», чтобы подключить заново.")
+                except Exception:
+                    pass
                 return
             logging.error("VK %s: %s", chat_id, e)
             time.sleep(30)
@@ -953,7 +1126,11 @@ def reset_day(chat_id):
 
 def process_vk_message(chat_id, api, event):
     uid = event.user_id
+    if not (0 < uid < 2000000000):
+        return  # страховка: чаты и сообщества не проходят
     p = profile(chat_id)
+    if not p.get("vk_token"):
+        return  # токен уже отвязан — сообщение не пересылаем
 
     if uid in p.get("banned", []):
         return
@@ -988,8 +1165,12 @@ def process_vk_message(chat_id, api, event):
     text_in = (event.text or "").strip()
     attachments = fetch_vk_attachments(chat_id, event.message_id)
 
-    if text_in:
-        vk_batch_send(chat_id, uid, who, text_in, silent)
+    in_dialog = (p.get("screen") == "dialog" and p.get("addressed") == uid)
+    if in_dialog:
+        if text_in:
+            vk_batch_send(chat_id, uid, who, text_in, silent)
+    elif text_in:
+        notify_incoming(chat_id, uid, who, text_in, silent)
 
     for kind, data in attachments:
         if kind == "video":
@@ -1001,7 +1182,7 @@ def process_vk_message(chat_id, api, event):
             blob = requests.get(data, timeout=90).content
         except Exception:
             continue
-        mid = tg_send_media(chat_id, kind, blob, f"💬 {who}:")
+        mid = tg_send_media(chat_id, kind, blob, f"💬 {who}:", silent)
         if mid:
             trash_add(chat_id, mid)
             p.setdefault("map", {})[str(mid)] = {
@@ -1040,7 +1221,7 @@ def send_to_vk(chat_id, text, quoted=None, attachment=None):
         else:
             dlg[uid]["order"] = new_order
             dlg[uid]["dir"] = "out"
-            p["batch"] = None
+        p["batch"] = None  # своё сообщение не приклеится к чужому
 
         save_users()
         send_tg(chat_id, f"✅ Ушло: **{html.escape(name)}**",
@@ -1200,7 +1381,8 @@ def diag_cmd(chat_id):
             lines.append(f"❌ Право на сообщения: нет ({e})\n"
                          "⚠️ Возьми токен заново: «🔑 Получить токен»")
     else:
-        lines.append("❌ Токен не привязан")
+        lines.append("❌ Токен не привязан — это и есть причина, почему "
+                     "команды стираются")
     lines.append(f"🔇 Глобальный мут: {'вкл' if p['muted'] else 'выкл'}; "
                  f"заглушено людей: {len(p.get('muted_ids', []))}; "
                  f"в чёрном списке: {len(p.get('banned', []))}")
@@ -1246,14 +1428,13 @@ def toggle_mute(chat_id, p):
 def confirm_unlink(chat_id, p, yes):
     if yes:
         p.update({"vk_token": None, "vk_id": None, "vk_name": None,
-                  "addressed": None})
+                  "addressed": None, "last_dialog": None})
         save_users()
         drop_session(chat_id)
         screen_start(chat_id,
                      "🔌 **ВК отключён, токен стёрт.**\n\n"
                      "Нажми «🔑 Получить токен», чтобы подключить заново.")
     else:
-        save_users()
         screen_menu(chat_id)
 
 
@@ -1262,8 +1443,9 @@ def handle_callback(cb):
     data = cb.get("data", "")
     p = profile(chat_id)
 
-    # выход из диалога — стираем всё лишнее из чата
-    if data in ("cmd:list", "cmd:menu") and p.get("screen") in ("dialog", "info"):
+    # выход из диалога или закрытие инфо-экрана — чистим чат
+    if data in ("cmd:list", "cmd:menu") \
+            and p.get("screen") in ("dialog", "info"):
         purge_chat(chat_id)
 
     if data == "unlink:yes":
@@ -1289,6 +1471,7 @@ def handle_callback(cb):
         p["last_dialog"] = uid
         save_users()
         screen_dialog(chat_id, uid)
+        open_pending(chat_id, uid)
     elif data.startswith("cmd:"):
         action = data[4:]
         if action == "list":
@@ -1325,7 +1508,7 @@ def handle_callback(cb):
             if p.get("vk_token"):
                 screen_unlink(chat_id, p.get("vk_name") or "ВК")
             else:
-                screen_start(chat_id)
+                screen_no_token(chat_id)
         elif action == "ban":
             uid = p.get("addressed")
             if not uid:
@@ -1411,7 +1594,7 @@ def handle_message(msg):
                         f"🟢 ВК уже подключён: "
                         f"**{html.escape(p['vk_name'])}**.")
         else:
-            screen_start(chat_id)
+            screen_no_token(chat_id)
         return
 
     if text == "/меню":
@@ -1420,7 +1603,7 @@ def handle_message(msg):
         if p.get("vk_token"):
             screen_menu(chat_id)
         else:
-            screen_start(chat_id)
+            screen_no_token(chat_id)
         return
 
     if text == "/приложение":
@@ -1457,7 +1640,7 @@ def handle_message(msg):
         return
 
     if not p.get("vk_token"):
-        screen_start(chat_id)
+        screen_no_token(chat_id)
         return
 
     # reply на входящее: адресат переключается на автора сообщения
@@ -1501,17 +1684,20 @@ def load_recent_dialogs(chat_id, limit=20):
     top_order = max((d.get("order", 0) for d in dlg.values()), default=0)
     changed = False
     for i, item in enumerate(data.get("items", [])):
-        peer = item["conversation"]["peer"]["id"]
-        if not (0 < peer < 2000000000) or peer == p.get("vk_id"):
+        peer = item["conversation"]["peer"]
+        if peer.get("type") != "user":
+            continue  # чаты и сообщества не попадают в список
+        peer_id = peer["id"]
+        if not (0 < peer_id < 2000000000) or peer_id == p.get("vk_id"):
             continue
-        info = people.get(peer, {})
+        info = people.get(peer_id, {})
         if info.get("bot"):
             continue
-        if peer not in dlg:
-            dlg[peer] = {"name": info.get("name") or f"id {peer}",
-                         "count": 0, "order": top_order - i,
-                         "dir": "out" if item["conversation"]["out_read"]
-                         else "in"}
+        if peer_id not in dlg:
+            dlg[peer_id] = {"name": info.get("name") or f"id {peer_id}",
+                            "count": 0, "order": top_order - i,
+                            "dir": "out"
+                            if item["conversation"]["out_read"] else "in"}
             changed = True
     if changed:
         save_users()
@@ -1528,13 +1714,23 @@ def dispatch_command(chat_id, text):
         screen_list(chat_id)
     elif text == "/кнопки":
         remove_bridge_buttons(chat_id)
+    elif text == "/чистка":
+        p["dialogs"] = {}
+        save_users()
+        if load_recent_dialogs(chat_id):
+            screen_list(chat_id, "🧹 Список очищен и собран заново "
+                                 "из живых переписок.")
+        else:
+            screen_list(chat_id, "🧹 Список очищен; появится по мере "
+                                 "переписки.")
     elif text == "/mute":
         if p.get("addressed"):
             if p["addressed"] not in p.setdefault("muted_ids", []):
                 p["muted_ids"].append(p["addressed"])
                 save_users()
-            send_tg(chat_id, f"🔇 От {html.escape(get_name(chat_id, p['addressed']))} "
-                             f"уведомлений больше не будет.", ephemeral=True)
+            send_tg(chat_id,
+                    f"🔇 От {html.escape(get_name(chat_id, p['addressed']))} "
+                    f"уведомлений больше не будет.", ephemeral=True)
         else:
             p["muted"] = True
             save_users()
@@ -1545,8 +1741,9 @@ def dispatch_command(chat_id, text):
             if p["addressed"] in p.get("muted_ids", []):
                 p["muted_ids"].remove(p["addressed"])
                 save_users()
-            send_tg(chat_id, f"🔊 От {html.escape(get_name(chat_id, p['addressed']))} "
-                             f"уведомления снова приходят.", ephemeral=True)
+            send_tg(chat_id,
+                    f"🔊 От {html.escape(get_name(chat_id, p['addressed']))} "
+                    f"уведомления снова приходят.", ephemeral=True)
         else:
             p["muted"] = False
             save_users()
@@ -1574,9 +1771,10 @@ def dispatch_command(chat_id, text):
             if uid in p.get("muted_ids", []):
                 p["muted_ids"].remove(uid)
             save_users()
-            send_tg(chat_id, f"🚫 {html.escape(get_name(chat_id, uid))} "
-                             f"в чёрном списке — сообщения игнорируются "
-                             f"молча.", ephemeral=True)
+            send_tg(chat_id,
+                    f"🚫 {html.escape(get_name(chat_id, uid))} "
+                    f"в чёрном списке — сообщения игнорируются молча.",
+                    ephemeral=True)
     elif text == "/unban":
         uid = p.get("addressed")
         if uid in p.get("banned", []):
@@ -1691,7 +1889,8 @@ def janitor():
             now = time.time()
             for chat_id, p in list(users.items()):
                 stale = [x for x in p.get("to_delete", [])
-                         if now - (x[1] if isinstance(x, list) else 0) > EPHEMERAL_TTL]
+                         if now - (x[1] if isinstance(x, list) else 0)
+                         > EPHEMERAL_TTL]
                 if not stale:
                     continue
                 for x in stale:
@@ -1706,18 +1905,17 @@ def janitor():
 def main():
     load_users()
 
-    if not TG_BOT_TOKEN:
-        print("ОШИБКА НАСТРОЙКИ: TG_BOT_TOKEN не задан.\n"
-              "Создай файл .env или экспортируй переменную окружения "
-              "TG_BOT_TOKEN с токеном от @BotFather и запусти снова.")
-        logging.error("КОНФИГУРАЦИЯ: TG_BOT_TOKEN не задан")
-        return
-
     threading.Thread(target=tg_listener, daemon=True).start()
     threading.Thread(target=backup_thread, daemon=True).start()
     threading.Thread(target=janitor, daemon=True).start()
-    logging.info("Бот запущен, пользователей: %d", len(users))
-    print(f"Бот запущен. Подключено пользователей: {len(users)}")
+    with_token = sum(1 for v in users.values() if v.get("vk_token"))
+    logging.info("Бот запущен (%s), пользователей: %d, с ВК: %d",
+                 BOT_VERSION, len(users), with_token)
+    print(f"Бот запущен ({BOT_VERSION}).")
+    print(f"База: пользователей {len(users)}, с привязанным ВК: {with_token}")
+    if not users:
+        print("⚠️ База пустая — старые привязки не загрузились. "
+              "Проверь наличие users.json рядом со скриптом.")
     for chat_id in list(users):
         if users[chat_id].get("vk_token"):
             start_vk_listener(chat_id)
