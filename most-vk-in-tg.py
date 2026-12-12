@@ -21,7 +21,10 @@
 # МЕДИА: фото, голосовые и файлы — в обе стороны (лимит Telegram 20 МБ).
 #   Видео из ВК приходит ссылкой.
 #
-# Запуск: python test_token.py
+# НАСТРОЙКА: токен бота берётся из переменной окружения TG_BOT_TOKEN
+#   (файл .env или export TG_BOT_TOKEN=...). В коде его быть не должно.
+#
+# Запуск: python main.py
 
 import datetime
 import html
@@ -42,7 +45,6 @@ import vk_api.utils
 from vk_api.longpoll import VkLongPoll, VkEventType
 
 # ==================== НАСТРОЙКИ ====================
-
 TG_BOT_TOKEN = "8816589435:AAFXZCZ-A1hGO-IDdUKF2nhpCwgtULMvI0U"
 API = "https://api.telegram.org/bot" + TG_BOT_TOKEN
 
@@ -162,7 +164,6 @@ def to_html(text):
     return text
 
 
-
 def fix_text(text):
     """Исправляет орфографию (Яндекс.Спеллер) и ставит заглавную в начале."""
     if not AUTO_FIX_TEXT:
@@ -204,7 +205,6 @@ def vk_online(chat_id):
     p["online_cache"] = [online, now]
     save_users()
     return online
-
 
 
 # ---------- «мусор» чата: всё, кроме карточки-экрана ----------
@@ -267,7 +267,6 @@ def fetch_vk_attachments(chat_id, message_id):
     return out
 
 
-
 def vk_send(chat_id, text, silent=False):
     """Отправка пересланного из ВК сообщения (без звука при муте)."""
     payload = {"chat_id": chat_id, "text": to_html(text)[:4000],
@@ -316,7 +315,6 @@ def vk_batch_send(chat_id, uid, who, text, silent=False):
         p.setdefault("map", {})[str(mid)] = {"u": uid, "t": text[:100]}
         save_users()
     return mid
-
 
 
 def tg_send_media(chat_id, kind, data, caption=None, silent=False):
@@ -669,10 +667,10 @@ def screen_menu(chat_id, text="🏠 **Главное меню**"):
 
     set_screen(chat_id, text, rows=rows, screen_name="menu")
 
+
 def info_rows():
     """Кнопка закрытия для информационных экранов."""
     return [[{"text": "❌ Закрыть", "callback_data": "cmd:menu"}]]
-
 
 
 def screen_list(chat_id, hint="Выбери адресата:"):
@@ -1024,7 +1022,7 @@ def send_to_vk(chat_id, text, quoted=None, attachment=None):
         send_tg(chat_id, "Сначала открой «📋 Список» и выбери адресата.",
                 ephemeral=True)
         return False
-        text = fix_text(text)
+    text = fix_text(text)
     name = get_name(chat_id, uid)
     if quoted:
         text = f"↩ Ответ на: «{quoted}»\n" + text
@@ -1157,7 +1155,6 @@ def stat_week(chat_id):
                screen_name="info")
 
 
-
 def history_cmd(chat_id):
     p = profile(chat_id)
     uid = p.get("addressed") or p.get("last_dialog")
@@ -1214,7 +1211,6 @@ def diag_cmd(chat_id):
         lines.append("🌙 Тихие часы: выключены")
     set_screen(chat_id, "\n".join(lines), rows=info_rows(),
                screen_name="info")
-
 
 
 # ---------- действия кнопок ----------
@@ -1290,10 +1286,7 @@ def handle_callback(cb):
         except ValueError:
             return
         p["addressed"] = uid
-        p["last_dialog"] = uid        # <-- вот эта
-        save_users()
-        screen_dialog(chat_id, uid)
-
+        p["last_dialog"] = uid
         save_users()
         screen_dialog(chat_id, uid)
     elif data.startswith("cmd:"):
@@ -1321,13 +1314,11 @@ def handle_callback(cb):
                 screen_dialog(chat_id, uid)
             else:
                 screen_menu(chat_id)
-
         elif action == "hist":
             history_cmd(chat_id)
         elif action == "help":
             set_screen(chat_id, HELP_TEXT, rows=info_rows(),
                        screen_name="info")
-
         elif action == "diag":
             diag_cmd(chat_id)
         elif action == "unlink":
@@ -1668,7 +1659,7 @@ def tg_listener():
                              timeout=30)
             if not r.ok and "409" in r.text:
                 print("КОНФЛИКТ 409: запущены две копии бота. "
-                      "Закройте все окна с test_token.py, оставьте одно.")
+                      "Закройте все окна, оставьте одно.")
                 logging.error("TG 409: другая копия бота держит getUpdates")
             for u in r.json().get("result", []):
                 tg_offset[0] = u["update_id"] + 1
@@ -1715,11 +1706,11 @@ def janitor():
 def main():
     load_users()
 
-    if TG_BOT_TOKEN.startswith("ваш_токен"):
-        print("ОШИБКА НАСТРОЙКИ: TG_BOT_TOKEN не заполнен.\n"
-              "Впиши токен от @BotFather в переменную TG_BOT_TOKEN "
-              "и запусти снова.")
-        logging.error("КОНФИГУРАЦИЯ: TG_BOT_TOKEN не заполнен")
+    if not TG_BOT_TOKEN:
+        print("ОШИБКА НАСТРОЙКИ: TG_BOT_TOKEN не задан.\n"
+              "Создай файл .env или экспортируй переменную окружения "
+              "TG_BOT_TOKEN с токеном от @BotFather и запусти снова.")
+        logging.error("КОНФИГУРАЦИЯ: TG_BOT_TOKEN не задан")
         return
 
     threading.Thread(target=tg_listener, daemon=True).start()
